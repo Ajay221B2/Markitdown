@@ -1,10 +1,15 @@
+"""Audio converter — extracts metadata via exiftool and transcribes audio via speech_recognition."""
+
 from typing import Any, BinaryIO
+import logging
 
 from ._exiftool import exiftool_metadata
 from ._transcribe_audio import transcribe_audio
 from .._base_converter import DocumentConverter, DocumentConverterResult
 from .._stream_info import StreamInfo
 from .._exceptions import MissingDependencyException
+
+logger = logging.getLogger(__name__)
 
 ACCEPTED_MIME_TYPE_PREFIXES = [
     "audio/x-wav",
@@ -31,17 +36,9 @@ class AudioConverter(DocumentConverter):
         stream_info: StreamInfo,
         **kwargs: Any,  # Options to pass to the converter
     ) -> bool:
-        mimetype = (stream_info.mimetype or "").lower()
-        extension = (stream_info.extension or "").lower()
-
-        if extension in ACCEPTED_FILE_EXTENSIONS:
-            return True
-
-        for prefix in ACCEPTED_MIME_TYPE_PREFIXES:
-            if mimetype.startswith(prefix):
-                return True
-
-        return False
+        return self._accepted_by_mime_or_ext(
+            stream_info, ACCEPTED_MIME_TYPE_PREFIXES, ACCEPTED_FILE_EXTENSIONS
+        )
 
     def convert(
         self,
@@ -52,9 +49,13 @@ class AudioConverter(DocumentConverter):
         md_content = ""
 
         # Add metadata
-        metadata = exiftool_metadata(
-            file_stream, exiftool_path=kwargs.get("exiftool_path")
-        )
+        try:
+            metadata = exiftool_metadata(
+                file_stream, exiftool_path=kwargs.get("exiftool_path")
+            )
+        except (FileNotFoundError, OSError, RuntimeError) as e:
+            logger.warning("AudioConverter: exiftool metadata extraction failed: %s", e)
+            metadata = None
         if metadata:
             for f in [
                 "Title",
@@ -96,6 +97,12 @@ class AudioConverter(DocumentConverter):
                     md_content += "\n\n### Audio Transcript:\n" + transcript
             except MissingDependencyException:
                 pass
+            except (OSError, RuntimeError, ValueError) as e:
+                logger.warning(
+                    "AudioConverter: transcription failed for format=%s: %s",
+                    audio_format,
+                    e,
+                )
 
         # Return the result
         return DocumentConverterResult(markdown=md_content.strip())

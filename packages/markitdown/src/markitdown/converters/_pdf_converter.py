@@ -1,3 +1,5 @@
+"""PDF converter — extracts text from PDFs via pdfplumber with pdfminer.six fallback."""
+
 import sys
 import io
 import re
@@ -505,17 +507,9 @@ class PdfConverter(DocumentConverter):
         stream_info: StreamInfo,
         **kwargs: Any,
     ) -> bool:
-        mimetype = (stream_info.mimetype or "").lower()
-        extension = (stream_info.extension or "").lower()
-
-        if extension in ACCEPTED_FILE_EXTENSIONS:
-            return True
-
-        for prefix in ACCEPTED_MIME_TYPE_PREFIXES:
-            if mimetype.startswith(prefix):
-                return True
-
-        return False
+        return self._accepted_by_mime_or_ext(
+            stream_info, ACCEPTED_MIME_TYPE_PREFIXES, ACCEPTED_FILE_EXTENSIONS
+        )
 
     def convert(
         self,
@@ -573,7 +567,7 @@ class PdfConverter(DocumentConverter):
             else:
                 markdown = "\n\n".join(markdown_chunks).strip()
 
-        except Exception:
+        except (ValueError, TypeError, IndexError, AttributeError, RuntimeError, OSError):
             # Fallback if pdfplumber fails
             pdf_bytes.seek(0)
             markdown = pdfminer.high_level.extract_text(pdf_bytes)

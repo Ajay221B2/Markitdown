@@ -1,3 +1,5 @@
+"""YouTube page converter — extracts video metadata, description, and transcript from YouTube watch pages."""
+
 import json
 import time
 import re
@@ -43,29 +45,17 @@ class YouTubeConverter(DocumentConverter):
         stream_info: StreamInfo,
         **kwargs: Any,  # Options to pass to the converter
     ) -> bool:
-        """
-        Make sure we're dealing with HTML content *from* YouTube.
-        """
+        """Make sure we're dealing with HTML content *from* YouTube."""
         url = stream_info.url or ""
-        mimetype = (stream_info.mimetype or "").lower()
-        extension = (stream_info.extension or "").lower()
 
         url = unquote(url)
         url = url.replace(r"\?", "?").replace(r"\=", "=")
 
         if not url.startswith("https://www.youtube.com/watch?"):
-            # Not a YouTube URL
             return False
-
-        if extension in ACCEPTED_FILE_EXTENSIONS:
-            return True
-
-        for prefix in ACCEPTED_MIME_TYPE_PREFIXES:
-            if mimetype.startswith(prefix):
-                return True
-
-        # Not HTML content
-        return False
+        return self._accepted_by_mime_or_ext(
+            stream_info, ACCEPTED_MIME_TYPE_PREFIXES, ACCEPTED_FILE_EXTENSIONS
+        )
 
     def convert(
         self,
@@ -111,7 +101,7 @@ class YouTubeConverter(DocumentConverter):
                         if attrdesc and isinstance(attrdesc, dict):
                             metadata["description"] = str(attrdesc.get("content", ""))
                     break
-        except Exception as e:
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
             print(f"Error extracting description: {e}")
             pass
 
@@ -173,7 +163,7 @@ class YouTubeConverter(DocumentConverter):
                         transcript_text = " ".join(
                             [part.text for part in transcript]
                         )  # type: ignore
-                except Exception as e:
+                except (OSError, RuntimeError, ValueError) as e:
                     # No transcript available
                     if len(languages) == 1:
                         print(f"Error fetching transcript: {e}")
@@ -208,17 +198,17 @@ class YouTubeConverter(DocumentConverter):
                 return metadata[k]
         return default
 
-    def _findKey(self, json: Any, key: str) -> Union[str, None]:  # TODO: Fix json type
+    def _findKey(self, data: Any, key: str) -> Union[str, None]:
         """Recursively search for a key in nested dictionary/list structures."""
-        if isinstance(json, list):
-            for elm in json:
+        if isinstance(data, list):
+            for elm in data:
                 ret = self._findKey(elm, key)
                 if ret is not None:
                     return ret
-        elif isinstance(json, dict):
-            for k, v in json.items():
+        elif isinstance(data, dict):
+            for k, v in data.items():
                 if k == key:
-                    return json[k]
+                    return data[k]
                 if result := self._findKey(v, key):
                     return result
         return None
@@ -235,4 +225,4 @@ class YouTubeConverter(DocumentConverter):
                     time.sleep(delay)  # Wait before retrying
                 attempt += 1
         # If all attempts fail, raise the last exception
-        raise Exception(f"Operation failed after {retries} attempts.")
+        raise RuntimeError(f"Operation failed after {retries} attempts.")

@@ -1,11 +1,17 @@
+"""HTML converter — generic HTML-to-Markdown conversion using markdownify with table support."""
+
 import io
+import logging
 import warnings
 from typing import Any, BinaryIO, Optional
 from bs4 import BeautifulSoup
 
 from .._base_converter import DocumentConverter, DocumentConverterResult
 from .._stream_info import StreamInfo
+from .._exceptions import FileConversionException
 from ._markdownify import _CustomMarkdownify
+
+logger = logging.getLogger(__name__)
 
 ACCEPTED_MIME_TYPE_PREFIXES = [
     "text/html",
@@ -27,17 +33,9 @@ class HtmlConverter(DocumentConverter):
         stream_info: StreamInfo,
         **kwargs: Any,  # Options to pass to the converter
     ) -> bool:
-        mimetype = (stream_info.mimetype or "").lower()
-        extension = (stream_info.extension or "").lower()
-
-        if extension in ACCEPTED_FILE_EXTENSIONS:
-            return True
-
-        for prefix in ACCEPTED_MIME_TYPE_PREFIXES:
-            if mimetype.startswith(prefix):
-                return True
-
-        return False
+        return self._accepted_by_mime_or_ext(
+            stream_info, ACCEPTED_MIME_TYPE_PREFIXES, ACCEPTED_FILE_EXTENSIONS
+        )
 
     def convert(
         self,
@@ -51,7 +49,13 @@ class HtmlConverter(DocumentConverter):
 
         # Parse the stream
         encoding = "utf-8" if stream_info.charset is None else stream_info.charset
-        soup = BeautifulSoup(file_stream, "html.parser", from_encoding=encoding)
+        try:
+            soup = BeautifulSoup(file_stream, "html.parser", from_encoding=encoding)
+        except (UnicodeDecodeError, LookupError) as e:
+            logger.warning("HTML parsing failed: encoding=%s: %s", encoding, e)
+            raise FileConversionException(
+                f"HtmlConverter: unable to parse HTML (encoding={encoding}): {e}"
+            ) from e
 
         # Remove javascript and style blocks
         for script in soup(["script", "style"]):

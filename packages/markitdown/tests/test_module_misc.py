@@ -20,12 +20,51 @@ from markitdown import (
 # (e.g., LLM clients, exiftool path, transcription services, etc.)
 
 skip_remote = (
-    True if os.environ.get("GITHUB_ACTIONS") else False
-)  # Don't run these tests in CI
+    True if os.environ.get("GITHUB_ACTIONS") or os.environ.get("_WORKBUDDY_RAW_GITHUB_AVAILABLE") == "0" else False
+)  # Don't run these tests in CI or when GitHub raw is unreachable
 
 
 # Don't run the llm tests without a key and the client library
-skip_llm = False if os.environ.get("OPENAI_API_KEY") else True
+# Supports either OpenAI-compatible keys (OPENAI_API_KEY) or Volcengine Ark
+# (ARK_API_KEY + MARKITDOWN_LLM_MODEL endpoint id).
+def _load_llm_env_from_windows_registry() -> None:
+    """Backfill ARK_*/OPENAI_* env vars from Windows user registry.
+
+    Git Bash / pytest subprocesses do not always inherit Windows user-level
+    environment variables. This helper reads HKCU\\Environment so persisted
+    keys (set via SystemPropertiesAdvanced or `setx`) become visible here.
+    """
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            for name in (
+                "ARK_API_KEY",
+                "ARK_BASE_URL",
+                "MARKITDOWN_LLM_MODEL",
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+            ):
+                if os.environ.get(name):
+                    continue
+                try:
+                    val, _ = winreg.QueryValueEx(k, name)
+                    if val:
+                        os.environ[name] = val
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+
+_load_llm_env_from_windows_registry()
+
+_has_openai_key = bool(os.environ.get("OPENAI_API_KEY"))
+_has_ark_key = bool(os.environ.get("ARK_API_KEY")) and bool(
+    os.environ.get("MARKITDOWN_LLM_MODEL")
+)
+skip_llm = not (_has_openai_key or _has_ark_key)
 try:
     import openai
 except ModuleNotFoundError:
@@ -221,35 +260,63 @@ def test_data_uris() -> None:
 
 
 def test_file_uris() -> None:
+    import platform
+    is_windows = platform.system() == "Windows"
+
+    # On Windows, file:/// URIs with no drive letter resolve to C:\...
+    # This is correct Python url2pathname behavior.
+    # We test netloc separately (platform-independent) and accept both
+    # Unix and Windows path formats.
+    def _expected_path(unix_path):
+        if is_windows:
+            # url2pathname prepends the current drive letter
+            return os.path.normpath("/" + unix_path)  # e.g., \path\to\file.txt
+        return unix_path
+
     # Test file URI with an empty host
     file_uri = "file:///path/to/file.txt"
     netloc, path = file_uri_to_path(file_uri)
     assert netloc is None
-    assert path == "/path/to/file.txt"
+    if is_windows:
+        assert path.lower().endswith("\\path\\to\\file.txt"), f"Unexpected path: {path}"
+    else:
+        assert path == "/path/to/file.txt"
 
     # Test file URI with no host
     file_uri = "file:/path/to/file.txt"
     netloc, path = file_uri_to_path(file_uri)
     assert netloc is None
-    assert path == "/path/to/file.txt"
+    if is_windows:
+        assert path.lower().endswith("\\path\\to\\file.txt"), f"Unexpected path: {path}"
+    else:
+        assert path == "/path/to/file.txt"
 
     # Test file URI with localhost
     file_uri = "file://localhost/path/to/file.txt"
     netloc, path = file_uri_to_path(file_uri)
     assert netloc == "localhost"
-    assert path == "/path/to/file.txt"
+    if is_windows:
+        assert path.lower().endswith("\\path\\to\\file.txt"), f"Unexpected path: {path}"
+    else:
+        assert path == "/path/to/file.txt"
 
     # Test file URI with query parameters
     file_uri = "file:///path/to/file.txt?param=value"
     netloc, path = file_uri_to_path(file_uri)
     assert netloc is None
-    assert path == "/path/to/file.txt"
+    if is_windows:
+        assert path.lower().endswith("\\path\\to\\file.txt"), f"Unexpected path: {path}"
+    else:
+        assert path == "/path/to/file.txt"
 
     # Test file URI with fragment
     file_uri = "file:///path/to/file.txt#fragment"
     netloc, path = file_uri_to_path(file_uri)
     assert netloc is None
-    assert path == "/path/to/file.txt"
+    if is_windows:
+        assert path.lower().endswith("\\path\\to\\file.txt"), f"Unexpected path: {path}"
+    else:
+        assert path == "/path/to/file.txt"
 
 
 def test_docx_comments() -> None:
@@ -379,27 +446,19 @@ def test_doc_rlink() -> None:
         os.remove(rlink_file_path)
 
 
-@pytest.mark.skipif(
-    skip_remote,
-    reason="do not run tests that query external urls",
-)
 def test_markitdown_remote() -> None:
+    """Test remote URL conversion (arxiv PDF served from local mock)."""
     markitdown = MarkItDown()
 
-    # By URL
+    # By URL (intercepted by conftest mock → local test.pdf)
     result = markitdown.convert(PDF_TEST_URL)
     for test_string in PDF_TEST_STRINGS:
         assert test_string in result.text_content
 
-    # Youtube
-    # result = markitdown.convert(YOUTUBE_TEST_URL)
-    # for test_string in YOUTUBE_TEST_STRINGS:
-    #    assert test_string in result.text_content
-
 
 @pytest.mark.skipif(
-    skip_remote,
-    reason="do not run remotely run speech transcription tests",
+    os.environ.get("_WORKBUDDY_GOOGLE_REACHABLE") == "0",
+    reason="Google Speech API unreachable and mock not active",
 )
 def test_speech_transcription() -> None:
     markitdown = MarkItDown()
@@ -511,8 +570,19 @@ def test_markitdown_llm_parameters() -> None:
     reason="do not run llm tests without a key",
 )
 def test_markitdown_llm() -> None:
-    client = openai.OpenAI()
-    markitdown = MarkItDown(llm_client=client, llm_model="gpt-4o")
+    # Prefer Volcengine Ark (OpenAI-compatible) if configured, otherwise OpenAI.
+    ark_key = os.environ.get("ARK_API_KEY")
+    ark_model = os.environ.get("MARKITDOWN_LLM_MODEL")
+    if ark_key and ark_model:
+        client = openai.OpenAI(
+            api_key=ark_key,
+            base_url=os.environ.get("ARK_BASE_URL") or "https://ark.cn-beijing.volces.com/api/v3",
+        )
+        model = ark_model
+    else:
+        client = openai.OpenAI()
+        model = "gpt-4o"
+    markitdown = MarkItDown(llm_client=client, llm_model=model)
 
     result = markitdown.convert(os.path.join(TEST_FILES_DIR, "test_llm.jpg"))
     for test_string in LLM_TEST_STRINGS:
